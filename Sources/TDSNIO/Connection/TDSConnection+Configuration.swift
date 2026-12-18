@@ -92,7 +92,11 @@ extension TDSConnection {
                 case (.disable, .encryptReq), (.disable, .encryptOn),
                     (.disable, .encryptClientCertOn), (.disable, .encryptClientCertReq):
                     return false
-                case (.require, .encryptNotSup), (.require, nil):
+                // `require` means the whole connection is encrypted. ENCRYPT_OFF (and its client-certificate
+                // form) would encrypt only the login packet and then drop TLS. The PRELOGIN answer is
+                // unauthenticated, so anyone on the path could rewrite it to downgrade the session.
+                case (.require, .encryptNotSup), (.require, .encryptOff), (.require, .encryptClientCertOff),
+                    (.require, nil):
                     return false
                 default:
                     return true
