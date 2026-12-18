@@ -2660,6 +2660,55 @@ extension TDSTests {
         }
     }
 
+    /// `require` never settles for less than a fully encrypted session: an answer that would encrypt
+    /// only the login, or nothing, ends the connection before the login or a TLS handshake is sent.
+    @Test(arguments: [
+        TDSFrontendMessageEncoder.PreloginEncryption.encryptOff, .encryptClientCertOff, .encryptNotSup,
+    ])
+    func requiredTLSRefusesAServerThatWouldNotEncryptTheSession(
+        serverEncryption: TDSFrontendMessageEncoder.PreloginEncryption
+    ) throws {
+        let channel = EmbeddedChannel()
+        let logger = Logger(label: "tds-nio-tests")
+        let configuration = TDSConnection.Configuration(
+            host: "sql.example.test",
+            username: "sa",
+            password: "Secret123!",
+            database: "master",
+            tls: .require(try NIOSSLContext(configuration: .makeClientConfiguration())),
+            clientHostName: "client"
+        )
+        let eventHandler = TDSEventsHandler(logger: logger)
+        let channelHandler = TDSChannelHandler(
+            configuration: configuration,
+            logger: logger
+        )
+        let postprocessor = TDSFrontendMessagePostProcessor(packetLength: configuration.packetSize)
+
+        try channel.pipeline.syncOperations.addHandler(eventHandler)
+        try channel.pipeline.syncOperations.addHandler(channelHandler, position: .before(eventHandler))
+        try channel.pipeline.syncOperations.addHandler(postprocessor, position: .before(channelHandler))
+
+        channel.pipeline.fireChannelActive()
+        _ = try channel.readOutbound(as: ByteBuffer.self)
+        _ = try? channel.writeInbound(
+            Self.packet(
+                type: .preloginLoginOrTablularResponse,
+                payload: Self.preloginResponsePayload(encryption: serverEncryption)
+            ))
+
+        expectNil(try channel.readOutbound(as: ByteBuffer.self))
+        // Read without waiting: before the fix the startup went on to TLS, and waiting would hang.
+        var startup: Result<Void, Error>?
+        eventHandler.startupDoneFuture.whenComplete { startup = $0.map { _ in } }
+        channel.embeddedEventLoop.run()
+        guard case .failure(let error) = startup else {
+            Issue.record("startup did not fail: \(String(describing: startup))")
+            return
+        }
+        expectEqual((error as? TDSSQLError)?.code, .connectionError)
+    }
+
     @Test func preloginEncryptionIsDerivedFromTLSMode() throws {
         let sslContext = try NIOSSLContext(configuration: .makeClientConfiguration())
 
@@ -2669,6 +2718,11 @@ extension TDSTests {
 
         expectFalse(TDSConnection.Configuration.TLS.disable.isCompatible(with: .encryptReq))
         expectFalse(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: .encryptNotSup))
+        expectFalse(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: .encryptOff))
+        expectFalse(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: .encryptClientCertOff))
+        expectFalse(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: nil))
+        expectTrue(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: .encryptOn))
+        expectTrue(TDSConnection.Configuration.TLS.require(sslContext).isCompatible(with: .encryptReq))
         expectTrue(TDSConnection.Configuration.TLS.prefer(sslContext).isCompatible(with: .encryptOff))
     }
 
